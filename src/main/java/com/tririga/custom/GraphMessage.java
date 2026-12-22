@@ -4,6 +4,7 @@ import java.util.List;
 
 public class GraphMessage {
     public String id;
+    public String internetMessageId;
     public String subject;
     public String receivedDateTime;
     public String sentDateTime;

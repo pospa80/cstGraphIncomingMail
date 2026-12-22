@@ -28,6 +28,7 @@ import java.util.*;
 
 import com.google.gson.Gson;
 
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.HttpPatch;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
@@ -42,11 +43,22 @@ import javax.xml.datatype.DatatypeFactory;
 
 public class cstIncomingMail implements CustomBusinessConnectTask {
     private String MAILBOX;
+    // Mail folder to read from, taken from the subscription resource path.
+    // Well-known name (e.g. "inbox") or folder ID. null = all folders.
+    private String MAIL_FOLDER;
     private String TENANT_ID;
     private String CLIENT_SECRET;
     private String CLIENT_ID;
     private static final String TRIRIGA_DATE_FORMAT = "MM/dd/yyyy HH:mm:ss";
     private long MESSAGE_ID;
+
+    // Module that contains the EmailMessage BO (module ID 17).
+    private static final String EMAIL_MODULE_NAME = "Mail";
+    // Text field on EmailMessage (section "General Info") holding the email's internetMessageId.
+    private static final String MESSAGE_ID_FIELD = "cstMessageIdTX";
+
+    private static final int CONNECT_TIMEOUT_MS = 15000;
+    private static final int READ_TIMEOUT_MS = 60000;
 
     static {
         Configurator.initialize(null, String.valueOf(cstIncomingMail.class.getClassLoader().getResource("custom-log4j2.xml")));
@@ -63,10 +75,7 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             for (Record record : records) {
                 subscriptionId = String.valueOf(record.getId());
             }
-//            recordHeaders = tws.getRecordDataHeaders(recordIds);
-//            WFVariable firstValue = (WFVariable) parameters.values().iterator().next();
-//            WFStepInfo stepInfo = (WFStepInfo) firstValue.getValue();
-//            subscriptionId = String.valueOf(stepInfo.getResultRecordId());
+            log.info("Run started: subscription={}, thread={}", subscriptionId, Thread.currentThread().getName());
         } catch (Exception ex) {
             log.error(ex.getMessage());
             return false;
@@ -92,8 +101,11 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
                 QueryResponseColumn[] queryResponseColumns = qrh.getQueryResponseColumns();
                 for (QueryResponseColumn qrc : queryResponseColumns) {
                     if (qrc.getValue() != null) {
-                        MAILBOX = qrc.getValue().split("/")[2];
-                        log.debug("Mailbox: {} ", MAILBOX);
+                        String[] pathParts = qrc.getValue().split("/");
+                        MAILBOX = pathParts[2];
+                        MAIL_FOLDER = extractFolder(pathParts);
+                        log.debug("Mailbox: {}, Folder: {} ", MAILBOX,
+                                MAIL_FOLDER == null ? "(all folders)" : MAIL_FOLDER);
                     }
                 }
             }
@@ -130,7 +142,6 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
 
                 String accessToken = token.getAccessToken();
 
-                //String accessToken = fetchAccessToken();
                 String jsonResponse = fetchUnreadEmails(accessToken);
                 List<GraphMessage> emails = parseEmails(jsonResponse);
                 if (emails != null) {
@@ -156,12 +167,13 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
 
         URL url = new URL(tokenUrl);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         conn.setRequestProperty("Accept", "application/x-www-form-urlencoded");
         conn.setDoOutput(true);
 
-        // Write body
         try (OutputStream os = conn.getOutputStream()) {
             os.write(body.getBytes("UTF-8"));
         }
@@ -172,14 +184,42 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
         return parseJsonValue(response, "access_token");
     }
 
+    /**
+     * Extracts the mail folder from a subscription resource path split on "/".
+     * Supports both forms Graph accepts:
+     *   /users/{mailbox}/mailFolders('Inbox')/messages
+     *   /users/{mailbox}/mailFolders/Inbox/messages
+     * Returns null when the path has no mailFolders segment (= all folders).
+     */
+    private String extractFolder(String[] pathParts) {
+        for (int i = 0; i < pathParts.length; i++) {
+            String p = pathParts[i];
+            String lower = p.toLowerCase();
+            if (lower.startsWith("mailfolders('") && p.endsWith("')")) {
+                return p.substring("mailFolders('".length(), p.length() - 2);
+            }
+            if (lower.equals("mailfolders") && i + 1 < pathParts.length && !pathParts[i + 1].isEmpty()) {
+                return pathParts[i + 1];
+            }
+        }
+        return null;
+    }
+
     private String fetchUnreadEmails(String accessToken) throws Exception {
+        String folderPart = (MAIL_FOLDER != null)
+                ? "/mailFolders/" + URLEncoder.encode(MAIL_FOLDER, "UTF-8")
+                : "";
+
         String mailUrl = "https://graph.microsoft.com/v1.0/users/" + MAILBOX
+                + folderPart
                 + "/messages"
                 + "?$filter=isRead%20eq%20false"
-                + "&$select=id,subject,body,from,receivedDateTime,sentDateTime,hasAttachments,toRecipients";
+                + "&$select=id,internetMessageId,subject,body,from,receivedDateTime,sentDateTime,hasAttachments,toRecipients";
 
         URL url = new URL(mailUrl);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("Authorization", "Bearer " + accessToken);
         conn.setRequestProperty("Content-Type", "application/json");
@@ -197,6 +237,8 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
 
         URL url = new URL(attachmentsUrl);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
         conn.setRequestMethod("GET");
         conn.setRequestProperty("Authorization", "Bearer " + accessToken);
         conn.setRequestProperty("Content-Type", "application/json");
@@ -213,26 +255,104 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
         return response.value;
     }
 
-    /**
-     * For every message that has attachments, fetch them from Graph and
-     * populate msg.attachments in place.
-     */
     private void populateAttachments(List<GraphMessage> messages, String accessToken) {
         for (GraphMessage msg : messages) {
             try {
                 String attachmentJson = fetchAttachments(accessToken, msg.id);
                 List<GraphEmailAttachment> attachments = parseAttachments(attachmentJson);
+                loadItemAttachments(attachments, msg.id, accessToken);
                 msg.attachments = attachments;
+                // DEBUG: what Graph returned for this message's attachments
+                log.debug("Message {} hasAttachments={} -> {} attachment(s) parsed",
+                        msg.id, msg.hasAttachments, attachments == null ? "null" : attachments.size());
             } catch (Exception e) {
                 log.error("Failed to fetch attachments for message " + msg.id, e);
             }
         }
     }
 
+    /**
+     * Attached emails, events and contacts are returned by Graph as itemAttachment,
+     * which has no contentBytes. Their raw content is fetched separately via /$value
+     * and stored on the attachment, so uploadAttachment can treat them as normal files.
+     */
+    private void loadItemAttachments(List<GraphEmailAttachment> attachments, String messageId, String accessToken) {
+        if (attachments == null) {
+            return;
+        }
+        for (GraphEmailAttachment a : attachments) {
+            if (!"#microsoft.graph.itemAttachment".equals(a.odataType)) {
+                continue;
+            }
+            try {
+                byte[] raw = fetchAttachmentRaw(accessToken, messageId, a.id);
+                String head = new String(raw, 0, Math.min(raw.length, 20), "UTF-8");
+
+                String ext = ".eml";
+                String type = "message/rfc822";
+                if (head.startsWith("BEGIN:VCALENDAR")) {
+                    ext = ".ics";
+                    type = "text/calendar";
+                } else if (head.startsWith("BEGIN:VCARD")) {
+                    ext = ".vcf";
+                    type = "text/vcard";
+                }
+
+                // The name is usually the email subject, without an extension
+                String name = a.name == null ? "" : a.name.replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]", "_").trim();
+                if (name.toLowerCase().endsWith(ext)) {
+                    name = name.substring(0, name.length() - ext.length());
+                }
+                if (name.isEmpty()) {
+                    name = "attached-item";
+                }
+                if (name.length() > 100) {
+                    name = name.substring(0, 100);
+                }
+
+                a.name = name + ext;
+                a.contentType = type;
+                a.contentBytes = Base64.getEncoder().encodeToString(raw);
+                log.debug("Loaded item attachment '{}' ({} bytes)", a.name, raw.length);
+            } catch (Exception e) {
+                log.error("Failed to fetch item attachment '" + a.name + "' for message " + messageId, e);
+            }
+        }
+    }
+
+    private byte[] fetchAttachmentRaw(String accessToken, String messageId, String attachmentId) throws Exception {
+        URL url = new URL("https://graph.microsoft.com/v1.0/users/" + MAILBOX
+                + "/messages/" + messageId
+                + "/attachments/" + attachmentId
+                + "/$value");
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setRequestMethod("GET");
+        conn.setRequestProperty("Authorization", "Bearer " + accessToken);
+
+        try {
+            int status = conn.getResponseCode();
+            if (status != 200) {
+                throw new Exception("Fetching raw attachment content returned HTTP " + status);
+            }
+            try (InputStream is = conn.getInputStream()) {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                int n;
+                while ((n = is.read(buffer)) != -1) {
+                    out.write(buffer, 0, n);
+                }
+                return out.toByteArray();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private void markAsRead(String accessToken, String messageId) throws Exception {
         String patchUrl = "https://graph.microsoft.com/v1.0/users/" + MAILBOX
                 + "/messages/" + messageId;
-
 
         try {
             SSLContext sslContext = SSLContext.getInstance("TLSv1.2");
@@ -247,6 +367,10 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
 
             CloseableHttpClient client = HttpClients.custom()
                     .setSSLSocketFactory(sslSocketFactory)
+                    .setDefaultRequestConfig(RequestConfig.custom()
+                            .setConnectTimeout(CONNECT_TIMEOUT_MS)
+                            .setSocketTimeout(READ_TIMEOUT_MS)
+                            .build())
                     .build();
 
             HttpPatch patch = new HttpPatch(patchUrl);
@@ -317,9 +441,15 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
         return response.value;
     }
 
-   private void createEmailMessageRecords(List<GraphMessage> messages, TririgaWS tws, String accessToken) {
+    private void createEmailMessageRecords(List<GraphMessage> messages, TririgaWS tws, String accessToken) {
         for (GraphMessage msg : messages) {
             try {
+                if (alreadyImported(msg.internetMessageId, tws)) {
+                    log.info("Message {} already imported - skipping", msg.internetMessageId);
+                    markAsRead(accessToken, msg.id);
+                    continue;
+                }
+
                 IntegrationSection section = new IntegrationSection();
                 section.setName("General Info");
 
@@ -334,19 +464,25 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
                 newRecord.setObjectTypeName("EmailMessage");
                 newRecord.setModuleId(17);
 
+                describeRecord("EmailMessage", newRecord);
                 ResponseHelperHeader rhh = tws.saveRecord(new IntegrationRecord[]{newRecord});
 
-                long newRecordId = extractRecordId(rhh);
+                long newRecordId = extractRecordId(rhh, "EmailMessage");
+                if (newRecordId <= 0) {
+                    log.error("Skipping attachments/addresses for message {} because EmailMessage was not created", msg.id);
+                    continue;
+                }
 
                 if (msg.attachments != null) {
                     for (GraphEmailAttachment attachment : msg.attachments) {
                         uploadAttachment(attachment, newRecordId, tws);
-
                     }
                 }
 
-                for (GraphPerson recipient : msg.toRecipients) {
-                    uploadToRecipient(recipient, newRecordId, tws);
+                if (msg.toRecipients != null) {
+                    for (GraphPerson recipient : msg.toRecipients) {
+                        uploadToRecipient(recipient, newRecordId, tws);
+                    }
                 }
 
                 if(msg.from != null) {
@@ -360,11 +496,38 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
                 triggerActions.setRecordId(newRecordId);
                 tws.triggerActions(new TriggerActions[]{triggerActions});
 
-                log.info("Created Email Message for {}: ", msg.id);
+                log.info("Created Email Message {} for {}: ", newRecordId, msg.id);
             } catch (Exception e) {
                 log.error("Failed to create EmailMessage record for subject: {}", msg.subject, e);
             }
         }
+    }
+
+    /**
+     * Returns true when an EmailMessage record with this internetMessageId already exists.
+     * If the query fails, the exception reaches the caller and the email stays unread for the next run.
+     */
+    private boolean alreadyImported(String internetMessageId, TririgaWS tws) throws Exception {
+        if (internetMessageId == null || internetMessageId.isEmpty()) {
+            log.warn("Message has no internetMessageId - duplicate check skipped");
+            return false;
+        }
+
+        DisplayLabel label = new DisplayLabel();
+        label.setFieldName(MESSAGE_ID_FIELD);
+        label.setSectionName("General Info");
+
+        Filter filter = new Filter();
+        filter.setDataType(Filter.DT_STRING);
+        filter.setFieldName(MESSAGE_ID_FIELD);
+        filter.setSectionName("General Info");
+        filter.setOperator(Filter.OP_EQUALS);
+        filter.setValue(internetMessageId);
+
+        QueryResult result = tws.runDynamicQuery("", EMAIL_MODULE_NAME, new String[]{"EmailMessage"}, null,
+                null, null, 2, new DisplayLabel[]{label}, null, null, new Filter[]{filter}, null, 1, 1);
+        QueryResponseHelper[] rows = result.getQueryResponseHelpers();
+        return rows != null && rows.length > 0;
     }
 
     private void uploadToRecipient(GraphPerson recipient, long recordId, TririgaWS tws) {
@@ -383,9 +546,13 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             newRecord.setObjectTypeName("EmailAddress");
             newRecord.setModuleId(17);
 
+            describeRecord("EmailAddress (To)", newRecord);
             ResponseHelperHeader rhh = tws.saveRecord(new IntegrationRecord[]{newRecord});
 
-            long newRecordId = extractRecordId(rhh);
+            long newRecordId = extractRecordId(rhh, "EmailAddress (To)");
+            if (newRecordId <= 0) {
+                return;
+            }
 
             Association association = new Association();
             association.setAssociatedRecordId(newRecordId);
@@ -415,9 +582,13 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             newRecord.setObjectTypeName("EmailAddress");
             newRecord.setModuleId(17);
 
+            describeRecord("EmailAddress (From)", newRecord);
             ResponseHelperHeader rhh = tws.saveRecord(new IntegrationRecord[]{newRecord});
 
-            long newRecordId = extractRecordId(rhh);
+            long newRecordId = extractRecordId(rhh, "EmailAddress (From)");
+            if (newRecordId <= 0) {
+                return;
+            }
 
             Association association = new Association();
             association.setAssociatedRecordId(newRecordId);
@@ -431,37 +602,96 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
         }
     }
 
-    private long extractRecordId(ResponseHelperHeader rhh) {
+    /**
+     * DEBUG: logs exactly what is being sent to saveRecord, so a failure can be
+     * matched against the BO, form, section and field names in Data Modeler / Form Builder.
+     */
+    private void describeRecord(String label, IntegrationRecord rec) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("saveRecord request [").append(label).append("] ")
+                .append("action=").append(rec.getActionName())
+                .append(", moduleId=").append(rec.getModuleId())
+                .append(", objectTypeId=").append(rec.getObjectTypeId())
+                .append(", objectTypeName=").append(rec.getObjectTypeName())
+                .append(", guiId=").append(rec.getGuiId())
+                .append(", id=").append(rec.getId());
+
+        IntegrationSection[] sections = rec.getSections();
+        if (sections != null) {
+            for (IntegrationSection s : sections) {
+                sb.append("\n  section '").append(s.getName()).append("'");
+                IntegrationField[] fields = s.getFields();
+                if (fields != null) {
+                    for (IntegrationField f : fields) {
+                        String v = f.getValue();
+                        int len = v == null ? 0 : v.length();
+                        if (v != null && v.length() > 200) {
+                            v = v.substring(0, 200) + "...";
+                        }
+                        sb.append("\n    ").append(f.getName())
+                                .append(" (len=").append(len).append(") = '").append(v).append("'");
+                    }
+                }
+            }
+        }
+        log.debug(sb.toString());
+    }
+
+    /**
+     * Returns the new record ID, or -1 on failure.
+     * DEBUG: logs every ResponseHelper BEFORE deciding success/failure.
+     * Previously the method returned on isAnyFailed() without ever looking
+     * at the helpers, which is where TRIRIGA puts the reason for the failure.
+     */
+    private long extractRecordId(ResponseHelperHeader rhh, String label) {
         if (rhh == null) {
-            log.error("saveRecord returned a null response header");
+            log.error("[{}] saveRecord returned a null response header", label);
             return -1;
         }
 
-        if (rhh.isAnyFailed()) {
-            log.error("saveRecord reported failure: failed=" + rhh.getFailed() + " total=" + rhh.getTotal());
-            return -1;
-        }
+        log.debug("[{}] saveRecord header: total={}, successful={}, failed={}, anyFailed={}",
+                label, rhh.getTotal(), rhh.getSuccessful(), rhh.getFailed(), rhh.isAnyFailed());
 
         ResponseHelper[] helpers = rhh.getResponseHelpers();
         if (helpers == null || helpers.length == 0) {
-            log.error("saveRecord response contained no responseHelpers entries");
+            log.error("[{}] saveRecord response contained no responseHelpers entries", label);
             return -1;
+        }
+
+        for (int i = 0; i < helpers.length; i++) {
+            ResponseHelper h = helpers[i];
+            // getValue() usually carries the error text when status is not Successful
+            log.debug("[{}] responseHelper[{}]: status='{}', recordId={}, id='{}', key='{}', name='{}', value='{}'",
+                    label, i, h.getStatus(), h.getRecordId(), h.getRecordId(), h.getKey(), h.getName(), h.getValue());
         }
 
         ResponseHelper helper = helpers[0];
 
-        if (!"Successful".equals(helper.getStatus())) {
-            log.error("saveRecord helper status not Successful: " + helper.getStatus());
+        if (rhh.isAnyFailed() || !"Successful".equals(helper.getStatus())) {
+            log.error("[{}] saveRecord failed: status='{}', message='{}'",
+                    label, helper.getStatus(), helper.getValue());
             return -1;
         }
 
+        log.info("[{}] extractRecordID -- {}", label, helper.getRecordId());
         return helper.getRecordId();
     }
 
     private void uploadAttachment(GraphEmailAttachment attachment, long recordId, TririgaWS tws) {
         try {
+            // DEBUG: what Graph gave us for this attachment
+            log.debug("Attachment for EmailMessage {}: name='{}', contentType='{}', size={}, contentBytes={}",
+                    recordId, attachment.name, attachment.contentType, attachment.size,
+                    attachment.contentBytes == null ? "NULL" : (attachment.contentBytes.length() + " base64 chars"));
+
+            if (attachment.contentBytes == null) {
+                // referenceAttachment (OneDrive link), or an itemAttachment whose raw content could not be fetched
+                log.warn("Attachment '{}' has no contentBytes (not a fileAttachment?) - skipping", attachment.name);
+                return;
+            }
+
             IntegrationSection section = new IntegrationSection();
-            section.setName("EmailAttachment");
+            section.setName("General Info");
 
             populateFieldsFromGraphAttachment(attachment, section);
 
@@ -474,11 +704,22 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             newRecord.setObjectTypeName("EmailAttachment");
             newRecord.setModuleId(17);
 
+            describeRecord("EmailAttachment", newRecord);
             ResponseHelperHeader rhh = tws.saveRecord(new IntegrationRecord[]{newRecord});
 
-            long newRecordId = extractRecordId(rhh);
+            long newRecordId = extractRecordId(rhh, "EmailAttachment");
+
+            // GUARD: never call upload() with -1, it only produces a misleading
+            // "No Smart Object with id '-1' exists" exception.
+            if (newRecordId <= 0) {
+                log.error("EmailAttachment record not created for '{}' - skipping content upload and association",
+                        attachment.name);
+                return;
+            }
 
             byte[] bytes = Base64.getDecoder().decode(attachment.contentBytes);
+            log.debug("Uploading {} bytes to EmailAttachment {} field 'Content' as '{}' ({})",
+                    bytes.length, newRecordId, attachment.name, attachment.contentType);
 
             DataHandler dh = new DataHandler(new ByteArrayDataSource(bytes, attachment.contentType));
             Content content = new Content();
@@ -486,7 +727,6 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             content.setRecordId(newRecordId);
             content.setFileName(attachment.name);
             content.setFieldName("Content");
-
 
             tws.upload(content);
 
@@ -498,6 +738,7 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             association.setReverseAssociationName("Email Attachment");
 
             tws.associateRecords(new Association[]{association});
+            log.debug("Associated EmailAttachment {} with EmailMessage {}", newRecordId, recordId);
 
         } catch (Exception e) {
             log.error("Failed to create EmailAttachment record for: " + attachment.name, e);
@@ -508,8 +749,9 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
     private void populateFieldsFromGraphMessage(GraphMessage msg, IntegrationSection section) {
         List<IntegrationField> fields = new ArrayList<>();
 
+        fields.add(buildField(MESSAGE_ID_FIELD, msg.internetMessageId));
         fields.add(buildField("Subject", msg.subject));
-        fields.add(buildField("Body", msg.body.content));
+        fields.add(buildField("Body", msg.body != null ? msg.body.content : null));
         fields.add(buildField("SentDate", formatDate(msg.sentDateTime)));
         fields.add(buildField("ReceivedDate", formatDate(msg.receivedDateTime)));
         section.setFields(fields.toArray(new IntegrationField[0]));
@@ -557,24 +799,5 @@ public class cstIncomingMail implements CustomBusinessConnectTask {
             log.warn("Failed to format date value: " + dateValue, e);
             return "";
         }
-//        try {
-//            Date parsed;
-//            if (dateValue instanceof Date) {
-//                parsed = (Date) dateValue;
-//            } else {
-//                // Graph returns ISO 8601 strings like "2026-06-22T14:30:00Z"
-//                parsed = DatatypeFactory.newInstance()
-//                        .newXMLGregorianCalendar(String.valueOf(dateValue))
-//                        .toGregorianCalendar()
-//                        .getTime();
-//            }
-//            log.info("Date: {}", new SimpleDateFormat(TRIRIGA_DATE_FORMAT).format(parsed));
-//            return new SimpleDateFormat(TRIRIGA_DATE_FORMAT).format(parsed);
-//        } catch (Exception e) {
-//            log.warn("Failed to format date value: " + dateValue, e);
-//            return "";
-//        }
     }
 }
-
-
